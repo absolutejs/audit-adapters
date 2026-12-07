@@ -27,6 +27,10 @@ beforeAll(async () => {
 afterAll(async () => {
   if (PG_URL === undefined) return;
   await sql.unsafe(`DROP TABLE IF EXISTS ${TEST_TABLE}`);
+  // The sink journals its table; the record goes with it.
+  await sql`
+    DELETE FROM audit_postgres_migrations WHERE table_name = ${TEST_TABLE}
+  `.catch(() => undefined);
   await sql.end();
 });
 

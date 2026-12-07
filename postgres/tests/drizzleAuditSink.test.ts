@@ -141,6 +141,10 @@ const integrationSql =
 afterAll(async () => {
   if (integrationSql === undefined) return;
   await integrationSql`DROP TABLE IF EXISTS audit_events`;
+  // The journal goes with the table, or the next run skips creating it.
+  await integrationSql`
+    DELETE FROM audit_postgres_migrations WHERE table_name = 'audit_events'
+  `.catch(() => undefined);
   await integrationSql.end();
 });
 
