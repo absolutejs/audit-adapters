@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0] — 2026-12-07
+
+- Migrations are an ordered list (`AUDIT_POSTGRES_MIGRATIONS`), numbered from
+  `0001` without gaps and checked on every run, so the schema can evolve,
+  destructively if need be: each migration runs once, after the one before it.
+- The runner refuses a table whose journal records a migration this version
+  doesn't know (migrated by a newer version) and a migration whose predecessor
+  isn't recorded.
+- The lazy adapter's `ensureSchema` goes through the journaled runner instead
+  of running the baseline SQL directly, so both paths share one history. It
+  creates `audit_postgres_migrations` on first use.
+- `0001_init` is unchanged: databases that recorded its digest keep running.
+
 ## [0.1.4] — 2026-07-28
 
 - Adds a package-owned `audit_postgres_migrations` journal with stable

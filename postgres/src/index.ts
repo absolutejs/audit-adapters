@@ -49,16 +49,22 @@ export {
 } from "./drizzle";
 export {
   AUDIT_POSTGRES_MIGRATION_JOURNAL_TABLE,
+  AUDIT_POSTGRES_MIGRATIONS,
+  assertOrderedMigrations,
   auditPostgresMigrationPlan,
   getAuditPostgresSchemaSql,
   runAuditPostgresMigrations,
   type AuditPostgresMigration,
   type AuditPostgresMigrationClient,
+  type AuditPostgresMigrationDefinition,
   type AuditPostgresSchemaOptions,
   type RunAuditPostgresMigrationsOptions,
 } from "./migrations";
 
-import { getAuditPostgresSchemaSql } from "./migrations";
+import {
+  auditPostgresMigrationPlan,
+  runAuditPostgresMigrations,
+} from "./migrations";
 
 /**
  * Minimal subset of `postgres`'s `Sql` type the adapter uses. Declaring
@@ -93,9 +99,9 @@ export type CreatePostgresAuditSinkOptions = {
    */
   table?: string;
   /**
-   * Run `CREATE TABLE IF NOT EXISTS` on first `append` / `list` /
-   * `prune`. Default `true`. Set `false` if you manage the schema
-   * yourself (migrations); the adapter then assumes the table exists.
+   * Apply the package's migrations (`runAuditPostgresMigrations`) on the
+   * first `append` / `list` / `prune`. Default `true`. Set `false` if you
+   * run them at deploy time; the adapter then assumes the table exists.
    */
   ensureSchema?: boolean;
 };
@@ -104,17 +110,21 @@ export const createPostgresAuditSink = (
   options: CreatePostgresAuditSinkOptions,
 ): AuditSink => {
   const table = options.table ?? "audit_events";
-  const schemaSql = getAuditPostgresSchemaSql({ table });
   const sql = options.sql as unknown as ExecutablePostgresTag;
+  // An unsafe table name fails here, before any query is built.
+  auditPostgresMigrationPlan({ table });
   const shouldEnsureSchema = options.ensureSchema ?? true;
 
   let schemaReady: Promise<void> | undefined;
   const ensureSchema = (): Promise<void> => {
     if (!shouldEnsureSchema) return Promise.resolve();
     if (schemaReady !== undefined) return schemaReady;
-    // postgres-js's `unsafe()` runs the package-owned multi-statement
-    // migration. All four statements are idempotent (`IF NOT EXISTS`).
-    schemaReady = Promise.resolve(sql.unsafe(schemaSql)).then(() => undefined);
+    // Through the journal, like a deploy-time run: every migration this
+    // version has, in order, once (migrations.ts).
+    schemaReady = runAuditPostgresMigrations({
+      client: { query: (text) => sql.unsafe(text) },
+      table,
+    });
     return schemaReady;
   };
 
