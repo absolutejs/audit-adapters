@@ -82,15 +82,26 @@ await runAuditPostgresMigrations({
 });
 ```
 
-The runner uses an atomic, digest-checked `0001_init` migration for each
-validated table name and records it in `audit_postgres_migrations`. Concurrent
-runners serialize with a transaction-scoped advisory lock. Existing tables
-created through the lazy adapter are safely adopted by the first runner.
-Changing an applied migration's SQL fails closed. The runner never creates or
-closes the injected client. `getAuditPostgresSchemaSql({ table? })` exposes the
-same deterministic, validated SQL for migration systems that apply SQL
-themselves, while `auditPostgresMigrationPlan({ table? })` exposes the numbered
-ID, SQL, and SHA-256 digest.
+The runner applies the package's migrations (`AUDIT_POSTGRES_MIGRATIONS`, today
+just `0001_init`) for each validated table name, in order, each in its own
+transaction, and records them in `audit_postgres_migrations` with the SHA-256
+digest of their SQL. Concurrent runners serialize with a transaction-scoped
+advisory lock. It fails closed when:
+
+- an applied migration's SQL changed (its digest no longer matches);
+- the journal holds a migration this version doesn't know (a newer version
+  migrated the table, and an older one must not run against it);
+- a migration's predecessor isn't recorded.
+
+Migrations are numbered from `0001` with no gaps; a new one is appended with
+the next number, and a shipped one is never edited. Because each runs exactly
+once after every earlier one, a later migration may be destructive. Existing
+tables created through the lazy adapter are adopted by the first runner, and
+the lazy adapter (`ensureSchema`) itself goes through the same runner. The
+runner never creates or closes the injected client.
+`getAuditPostgresSchemaSql({ table? })` exposes the baseline SQL for migration
+systems that apply SQL themselves, and `auditPostgresMigrationPlan({ table? })`
+exposes each migration's ID, SQL, and digest.
 
 ### postgres.js
 
@@ -176,6 +187,10 @@ const auditPostgresMigrationPlan: ({ table? }) => Array<{
   digest: string;
 }>;
 const runAuditPostgresMigrations: ({ client, table? }) => Promise<void>;
+const AUDIT_POSTGRES_MIGRATIONS: ReadonlyArray<{
+  id: string; // 0001_init, 0002_…
+  sql: (table: string) => string;
+}>;
 
 type CreatePostgresAuditSinkOptions = {
   sql: PostgresTag; // postgres-js or @neondatabase/serverless
