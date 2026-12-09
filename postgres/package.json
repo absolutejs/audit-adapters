@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/audit-postgres",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Postgres-backed AuditSink for @absolutejs/audit with first-class Drizzle and tagged-template adapters, native JSONB metadata, and indexed history.",
   "repository": {
     "type": "git",
