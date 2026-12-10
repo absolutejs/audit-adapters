@@ -1,5 +1,5 @@
 import { defineManifest } from '@absolutejs/manifest';
-import { Type } from '@sinclair/typebox';
+import { Type } from 'typebox';
 import type { CreateS3AuditSinkOptions } from './index';
 
 /* Plain AdapterImplementation literal (no defineImplementation checker):

@@ -1,5 +1,5 @@
 import { defineManifest } from '@absolutejs/manifest';
-import { Type } from '@sinclair/typebox';
+import { Type } from 'typebox';
 import type { AuditElysiaOptions } from './index';
 
 /* Serializable subset of AuditElysiaOptions: kind / requestIdHeader /
