@@ -3,6 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/pglite";
+import { drizzle as drizzleBunSql } from "drizzle-orm/bun-sql/postgres";
 import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import {
   createBunSqlDrizzleAuditSink,
@@ -125,6 +126,30 @@ describe("createDrizzleAuditSink", () => {
     ]);
   });
 
+  test("stores metadata as a native JSONB object through the default mapping", async () => {
+    const { client, db } = database;
+    const sink = createDrizzleAuditSink({ db });
+    await sink.append({
+      at: 100,
+      kind: "native-jsonb",
+      metadata: { nested: { retained: true } },
+    });
+
+    const storage = await client.query<{ metadataType: string }>(`
+      SELECT jsonb_typeof(metadata) AS "metadataType"
+      FROM audit_events
+      WHERE kind = 'native-jsonb'
+    `);
+    expect(storage.rows[0]?.metadataType).toBe("object");
+    expect(await sink.list?.()).toEqual([
+      {
+        at: 100,
+        kind: "native-jsonb",
+        metadata: { nested: { retained: true } },
+      },
+    ]);
+  });
+
   test("rejects unbounded query limits", async () => {
     const { db } = database;
     const sink = createDrizzleAuditSink({ db });
@@ -174,6 +199,62 @@ describe.skipIf(PG_URL === undefined)(
         WHERE kind = 'native-jsonb'
       `;
       expect(storage[0]?.metadataType).toBe("object");
+      const listed = await sink.list?.({ kind: "native-jsonb" });
+      expect(listed?.[0]?.metadata).toEqual({ nested: { retained: true } });
+    });
+
+    test("reads rows written by the legacy string codec", async () => {
+      if (integrationSql === undefined)
+        throw new Error("AUDIT_PG_TEST_URL is required");
+
+      await runAuditPostgresMigrations({
+        client: {
+          query: (text) => integrationSql.unsafe(text),
+        },
+      });
+      await integrationSql.unsafe(
+        `INSERT INTO audit_events (at, kind, metadata)
+         VALUES (150, 'legacy-string', to_jsonb($1::text))`,
+        [JSON.stringify({ retained: true })],
+      );
+      const sink = createDrizzleAuditSink({
+        db: drizzlePostgres({ client: integrationSql }),
+      });
+      const listed = await sink.list?.({ kind: "legacy-string" });
+      expect(listed?.[0]?.metadata).toEqual({ retained: true });
+    });
+
+    test("stores metadata as a native JSONB object through Bun SQL", async () => {
+      if (integrationSql === undefined || PG_URL === undefined)
+        throw new Error("AUDIT_PG_TEST_URL is required");
+
+      await runAuditPostgresMigrations({
+        client: {
+          query: (text) => integrationSql.unsafe(text),
+        },
+      });
+      const bunClient = new Bun.SQL(PG_URL);
+      try {
+        const sink = createBunSqlDrizzleAuditSink({
+          db: drizzleBunSql({ client: bunClient }),
+        });
+        await sink.append({
+          at: 200,
+          kind: "bun-sql-jsonb",
+          metadata: { nested: { retained: true } },
+        });
+
+        const storage = await integrationSql<{ metadataType: string }[]>`
+          SELECT jsonb_typeof(metadata) AS "metadataType"
+          FROM audit_events
+          WHERE kind = 'bun-sql-jsonb'
+        `;
+        expect(storage[0]?.metadataType).toBe("object");
+        const listed = await sink.list?.({ kind: "bun-sql-jsonb" });
+        expect(listed?.[0]?.metadata).toEqual({ nested: { retained: true } });
+      } finally {
+        await bunClient.close();
+      }
     });
   },
 );

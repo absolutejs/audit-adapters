@@ -24,21 +24,21 @@ import {
   type PgAsyncDatabase,
 } from "drizzle-orm/pg-core";
 
-const portableJsonb = customType<{ data: unknown; driverData: unknown }>({
-  dataType: () => "jsonb",
-  fromDriver: (value) =>
-    typeof value === "string" ? JSON.parse(value) : value,
-  toDriver: (value) => JSON.stringify(value),
-});
-
-const bunSqlJsonb = customType<{ data: unknown; driverData: unknown }>({
+/**
+ * JSONB metadata codec. Writes pass the object through so the driver encodes
+ * it as native JSONB: since drizzle-orm 1.0.0-rc.5 no driver (postgres.js
+ * included) needs a pre-stringified value, and pre-stringifying stores a JSONB
+ * string instead of an object. Reads still accept string-encoded rows written
+ * by earlier releases.
+ */
+const nativeJsonb = customType<{ data: unknown; driverData: unknown }>({
   dataType: () => "jsonb",
   fromDriver: (value) =>
     typeof value === "string" ? JSON.parse(value) : value,
   toDriver: (value) => value,
 });
 
-const createAuditEventsTable = (metadata: ReturnType<typeof portableJsonb>) =>
+const createAuditEventsTable = (metadata: ReturnType<typeof nativeJsonb>) =>
   pgTable(
     "audit_events",
     {
@@ -58,15 +58,14 @@ const createAuditEventsTable = (metadata: ReturnType<typeof portableJsonb>) =>
     ],
   );
 
-/**
- * The portable postgres.js/Neon table mapping retained for backward
- * compatibility. Use `auditEventsBunSql` with Bun SQL so native JSONB values
- * are passed to Bun's driver without pre-stringification.
- */
-export const auditEvents = createAuditEventsTable(portableJsonb());
+/** Table mapping for postgres.js, Neon, node-postgres, PGlite and Bun SQL. */
+export const auditEvents = createAuditEventsTable(nativeJsonb());
 
-/** Bun SQL table mapping for native object/array JSONB parameters. */
-export const auditEventsBunSql = createAuditEventsTable(bunSqlJsonb());
+/**
+ * Bun SQL table mapping, kept for compatibility. Since drizzle-orm
+ * 1.0.0-rc.6 it maps metadata exactly as `auditEvents` does.
+ */
+export const auditEventsBunSql = createAuditEventsTable(nativeJsonb());
 
 export const auditDrizzleSchema = { auditEvents };
 export const auditBunSqlDrizzleSchema = { auditEvents: auditEventsBunSql };
@@ -79,10 +78,7 @@ export type CreateDrizzleAuditSinkOptions<DB extends AnyPgDatabase> = {
    * The sink never creates or mutates schema at application runtime.
    */
   db: DB;
-  /**
-   * Package-owned table mapping. Defaults to the portable postgres.js mapping.
-   * Pass `auditEventsBunSql` when the Drizzle database uses Bun SQL.
-   */
+  /** Package-owned table mapping. Defaults to `auditEvents`. */
   table?: typeof auditEvents;
 };
 

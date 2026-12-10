@@ -46,22 +46,14 @@ const audit = createAudit({
 });
 ```
 
-When the Drizzle database uses Bun SQL, opt into the Bun-native JSONB mapping
-and sink so object and array parameters are not pre-stringified:
+`auditEvents`, `auditDrizzleSchema`, and `createDrizzleAuditSink` pass
+metadata objects to the driver unchanged, so they are stored as native JSONB
+objects (covered by tests on postgres.js, Bun SQL, and PGlite). The Bun SQL exports (`auditEventsBunSql`,
+`auditBunSqlDrizzleSchema`, `createBunSqlDrizzleAuditSink`) remain for
+compatibility and map metadata the same way.
 
-```ts
-export { auditEventsBunSql as auditEvents } from "@absolutejs/audit-postgres";
-
-import { createBunSqlDrizzleAuditSink } from "@absolutejs/audit-postgres";
-
-const sink = createBunSqlDrizzleAuditSink({ db });
-```
-
-`auditBunSqlDrizzleSchema` provides the same mapping as a schema object. The
-default `auditEvents`, `auditDrizzleSchema`, and `createDrizzleAuditSink`
-exports retain their existing postgres.js-compatible codec. Select the mapping
-from the configured database driver rather than the JavaScript runtime:
-postgres.js can itself run under Bun.
+Requires drizzle-orm `>=1.0.0-rc.6`. Rows that earlier releases stored as
+JSONB strings are still read back as objects.
 
 The Drizzle adapter deliberately never runs DDL at application runtime. It
 exports `auditEvents` and `auditDrizzleSchema`, uses native typed JSONB, and

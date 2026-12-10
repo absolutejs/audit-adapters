@@ -6,6 +6,42 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "Exported Drizzle tables are assignable to drizzle-orm rc.6 PgTable again (rc.5 added the isAlias table config field), and Drizzle metadata is stored as a native JSONB object on postgres.js: it is no longer pre-stringified, which under drizzle-orm rc.5+ stored a JSONB string. Rows stored as strings by earlier releases still read back as objects",
+					"symbols": [
+						"auditEvents",
+						"auditEventsBunSql",
+						"auditDrizzleSchema",
+						"auditBunSqlDrizzleSchema",
+						"createDrizzleAuditSink",
+						"createBunSqlDrizzleAuditSink",
+						"CreateDrizzleAuditSinkOptions"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Upgrade drizzle-orm (and drizzle-kit) to 1.0.0-rc.6 alongside this release.",
+						"manual": true
+					},
+					"summary": "Requires drizzle-orm 1.0.0-rc.6 or later: the exported Drizzle tables are built against rc.6's table types, which rc.4 and earlier do not accept",
+					"symbols": [
+						"auditEvents",
+						"auditEventsBunSql",
+						"auditDrizzleSchema",
+						"auditBunSqlDrizzleSchema",
+						"createDrizzleAuditSink",
+						"createBunSqlDrizzleAuditSink",
+						"CreateDrizzleAuditSinkOptions"
+					]
+				}
+			],
+			"date": "2026-12-10",
+			"version": "0.3.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "Builds its manifest with typebox 1.x, which @absolutejs/manifest 0.10 requires; with @sinclair/typebox, the sink's setting defaults were skipped when applied",
 					"symbols": [
 						"manifest"

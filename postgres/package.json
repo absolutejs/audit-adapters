@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/audit-postgres",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Postgres-backed AuditSink for @absolutejs/audit with first-class Drizzle and tagged-template adapters, native JSONB metadata, and indexed history.",
   "repository": {
     "type": "git",
@@ -44,7 +44,7 @@
   },
   "peerDependencies": {
     "@absolutejs/audit": ">=0.2.1 <0.3.0",
-    "drizzle-orm": ">=1.0.0-rc.4 <2"
+    "drizzle-orm": ">=1.0.0-rc.6 <2"
   },
   "devDependencies": {
     "@absolutejs/audit": "0.2.5",
@@ -54,7 +54,7 @@
     "postgres": "3.4.9",
     "prettier": "3.5.3",
     "typescript": "5.8.3",
-    "drizzle-orm": "1.0.0-rc.4"
+    "drizzle-orm": "1.0.0-rc.6"
   },
   "exports": {
     ".": {
