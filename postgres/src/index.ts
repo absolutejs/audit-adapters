@@ -109,6 +109,12 @@ export type CreatePostgresAuditSinkOptions = {
 export const createPostgresAuditSink = (
   options: CreatePostgresAuditSinkOptions,
 ): AuditSink => {
+  if (
+    typeof options?.sql !== "function" ||
+    typeof (options.sql as unknown as ExecutablePostgresTag).unsafe !==
+      "function"
+  )
+    throw TypeError("Supply a SQL tag with unsafe()");
   const table = options.table ?? "audit_events";
   const sql = options.sql as unknown as ExecutablePostgresTag;
   // An unsafe table name fails here, before any query is built.
@@ -124,6 +130,9 @@ export const createPostgresAuditSink = (
     schemaReady = runAuditPostgresMigrations({
       client: { query: (text) => sql.unsafe(text) },
       table,
+    }).catch((error) => {
+      schemaReady = undefined;
+      throw error;
     });
     return schemaReady;
   };
@@ -142,6 +151,8 @@ export const createPostgresAuditSink = (
     // cost is negligible per call. Verbose but type-safe and uses
     // the ${} binds correctly.
     const limit = filter?.limit ?? 100;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
+      throw TypeError("Invalid audit query limit");
     const kind = filter?.kind;
     const actor = filter?.actor;
     const since = filter?.since;
@@ -162,7 +173,7 @@ export const createPostgresAuditSink = (
 				SELECT id, at, kind, actor, target, metadata
 				FROM ${sql.unsafe(table)}
 				WHERE
-					(${kind ?? null}::text IS NULL OR kind LIKE '%' || ${kind ?? ""} || '%')
+					(${kind ?? null}::text IS NULL OR strpos(kind, ${kind ?? ""}) > 0)
 					AND (${actor ?? null}::text IS NULL OR actor = ${actor ?? null})
 					AND (${since ?? null}::bigint IS NULL OR at >= ${since ?? 0})
 					AND (${until ?? null}::bigint IS NULL OR at <= ${until ?? 0})

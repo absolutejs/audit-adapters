@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Report rejected Audit 0.3 appends and redaction failures without changing completed responses.",
+					"symbols": [
+						"auditElysia",
+						"AuditElysiaOptions"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.3.4"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Depends on @absolutejs/telemetry 0.4.0, so an app installs one copy"
 				}

@@ -8,7 +8,7 @@ import {
   desc,
   eq,
   gte,
-  ilike,
+  sql,
   isNotNull,
   lt,
   lte,
@@ -117,7 +117,7 @@ export const createDrizzleAuditSink = <DB extends AnyPgDatabase>({
     if (filter?.actor !== undefined)
       conditions.push(eq(table.actor, filter.actor));
     if (filter?.kind !== undefined)
-      conditions.push(ilike(table.kind, `%${filter.kind}%`));
+      conditions.push(sql`strpos(${table.kind}, ${filter.kind}) > 0`);
     if (filter?.since !== undefined)
       conditions.push(gte(table.at, filter.since));
     if (filter?.until !== undefined)

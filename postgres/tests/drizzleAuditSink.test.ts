@@ -1,6 +1,13 @@
 import { createAudit, verifyChain, withIntegrity } from "@absolutejs/audit";
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/pglite";
 import { drizzle as drizzleBunSql } from "drizzle-orm/bun-sql/postgres";
@@ -26,13 +33,14 @@ const createTestDatabase = async () => {
   return { client, db: drizzle({ client }) };
 };
 
-let database: Awaited<ReturnType<typeof createTestDatabase>>;
-
-beforeEach(async () => {
-  database = await createTestDatabase();
-});
-
 describe("createDrizzleAuditSink", () => {
+  let database: Awaited<ReturnType<typeof createTestDatabase>>;
+  beforeEach(async () => {
+    database = await createTestDatabase();
+  });
+  afterEach(async () => {
+    await database.client.close();
+  });
   test("filters and orders recent events through the schema", async () => {
     const { db } = database;
     const sink = createDrizzleAuditSink({ db });

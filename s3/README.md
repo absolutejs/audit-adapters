@@ -1,160 +1,41 @@
 # @absolutejs/audit-s3
 
-S3-compatible `AuditSink` for [@absolutejs/audit](https://github.com/absolutejs/audit).
+Archive Audit events as JSONL through an injected `put(key, body, contentType)` callback. Version 0.2 requires Audit 0.3.
 
-Buffered JSONL writes to AWS S3 / Cloudflare R2 / Backblaze B2 / MinIO — any
-store with a "put a string at a key" API.
+## Durable delivery
 
-## Why S3 for audit logs
-
-- **WORM (write-once-read-many) buckets** give legal hold for compliance
-  retention (SOC2, HIPAA, FedRAMP). The hash-chain in
-  `@absolutejs/audit`'s `withIntegrity()` gives tamper-evidence; WORM
-  prevents deletion even by an admin.
-- **Lifecycle policies** handle retention windows without a cron job.
-  "Move to Glacier after 90 days, delete after 7 years" is one bucket
-  policy.
-- **Cheap.** Cold-tier storage costs cents/GB-month.
-- **Queryable later** via Athena, DuckDB, or `s3 ls | xargs cat`.
-
-S3 objects are immutable, so the sink buffers events and flushes as JSONL
-files keyed by time. Object keys are lexically sortable; `s3 ls audit/`
-returns events in chronological order.
-
-## Install
-
-```sh
-bun add @absolutejs/audit @absolutejs/audit-s3
-# Bring whichever S3 client you already use — no SDK lock-in:
-bun add @aws-sdk/client-s3      # OR
-# (Cloudflare R2 Workers binding — no install)
-```
-
-## Usage
-
-### AWS SDK v3
+For critical evidence, use the [Audit transactional outbox](https://github.com/absolutejs/audit#durable-delivery-with-postgresql). Run a worker against one stable destination and bucket.
 
 ```ts
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { createAudit, withIntegrity, memorySink } from '@absolutejs/audit';
-import { createS3AuditSink } from '@absolutejs/audit-s3';
+import { s3AuditDelivery, auditObjectKey } from '@absolutejs/audit-s3'
 
-const s3 = new S3Client({ region: 'us-east-1' });
-
-const audit = createAudit({
-  sinks: [
-    memorySink({ max: 1000 }),                          // hot tail for queries
-    withIntegrity(                                       // tamper-evident
-      createS3AuditSink({
-        put: async (key, body, contentType) => {
-          await s3.send(new PutObjectCommand({
-            Bucket: 'my-audit-bucket',
-            Key: key,
-            Body: body,
-            ContentType: contentType,
-          }));
-        },
-        prefix: 'audit/prod/',
-        flushIntervalMs: 5_000,
-      }),
-      { secret: process.env.AUDIT_SECRET, writerId: 'shard-A' }
-    ),
-  ],
-});
-
-await audit.append({
-  kind: 'auth.login',
-  actor: 'user-123',
-  metadata: { ip: '10.0.0.1' },
-});
-
-// On graceful shutdown:
-await audit.close();
+const result = await outbox.runOnce({
+  tenant: 'store',
+  destination: 'archive',
+  deliver: s3AuditDelivery(put)
+})
 ```
 
-### Cloudflare R2 (Workers)
+The outbox stores exact JSONL bytes before delivery. `auditObjectKey(intent)` derives the key from the immutable tenant, destination and event ID. Preserve that mapping across restarts. Configure one PUT attempt and conditional create in the client. Treat an existing object as uncertain until you verify its contents. Check unconfirmed counts and review rows through the outbox. Confirm only an exact match. Replay only after confirming absence and stopping the original operation. A failed PUT never automatically repeats in the adapter.
+
+## Migration from 0.1
 
 ```ts
-import { createS3AuditSink } from '@absolutejs/audit-s3';
+import { createS3AuditSink } from '@absolutejs/audit-s3'
+import { createAudit, bestEffort } from '@absolutejs/audit'
 
-const sink = createS3AuditSink({
-  put: async (key, body, contentType) => {
-    await env.AUDIT_BUCKET.put(key, body, { httpMetadata: { contentType } });
-  },
-});
+const archive = createS3AuditSink({
+  put, maxBatchSize: 1000, maxBatchBytes: 5000000, flushIntervalMs: 5000,
+  onReview: async (review, key) => saveOperatorDecision(review, key)
+})
+const audit = createAudit({ sinks: [primary, bestEffort(archive)] })
 ```
 
-### MinIO
-
-Same as AWS SDK — MinIO speaks S3 protocol. Point the `S3Client` at your
-MinIO endpoint and the adapter doesn't care.
-
-## Object key layout
-
-Default `keyFor` produces:
-
-```
-audit/2026-05-30/19-42-15.123-abcd1234.jsonl
-```
-
-- **Date prefix** (`2026-05-30/`) — lifecycle policies key off this.
-- **Time component** (`19-42-15.123-`) — UTC `HH-MM-SS.mmm`. Lexical sort
-  = chronological order.
-- **8 hex chars random tail** — collision-resistant for two flushes at
-  the same millisecond.
-- **`.jsonl`** — one JSON-encoded event per line, trailing newline.
-
-Override via the `keyFor` option for tenant-fan-out or hourly partitions.
-
-## Flush triggers
-
-Whichever fires first:
-
-| Trigger | Default | Option |
-|---|---|---|
-| Buffer reaches event count | 1000 | `maxBatchSize` |
-| Buffer reaches byte count | 5_000_000 (5 MB) | `maxBatchBytes` |
-| Time since last flush | 5_000 ms | `flushIntervalMs` |
-| Manual | (caller) | `await sink.flush()` |
-| Close | (caller) | `await sink.close()` |
-
-Set `flushIntervalMs: 0` to disable the periodic timer (size-only flushing).
-
-## Crash safety
-
-Unflushed events are **lost** on process kill. For stricter durability,
-pair the S3 sink with a synchronous sink (Postgres) for critical events
-— S3 is the long-term archive, not the source of truth between flushes.
-Lower `flushIntervalMs` to shrink the loss window at the cost of more
-S3 PUTs.
-
-## What this sink does NOT do
-
-- **`list` / `prune`** — not implemented. Read audit logs out of S3 via
-  Athena / `s3 ls` / DuckDB; enforce retention via S3 lifecycle policies.
-  The sink is write-only.
-- **Retry on PUT failure** — `onPutError` callback fires once; the batch
-  is dropped. Wire your own retry queue if you need at-least-once.
-- **Multipart upload** — every batch is one PUT. If your batches grow
-  past S3's 5GB PutObject limit you have other problems.
-
-## Integrity across batches
-
-The tamper-evident chain from `withIntegrity()` works across batch
-boundaries automatically. Each event is hashed at append time against
-the prior event's hash; the S3 sink only buffers + flushes — it doesn't
-touch the chain. To verify a chain that spans multiple S3 objects:
-
-```ts
-import { verifyChain } from '@absolutejs/audit';
-
-// Pull every JSONL object back, sort lexically (= chronologically), flatten:
-const allEvents = orderedJsonlBodies.flatMap(body =>
-  body.split('\n').filter(Boolean).map(line => JSON.parse(line))
-);
-const result = await verifyChain(allEvents, secret);
-// { ok: true } or { ok: false, brokenAt: <index> }
-```
+- An unwrapped required archive must complete a flush for each append. Use bestEffort only for optional batching. Unflushed or uncertain in-memory batches disappear if the process dies. Use the outbox for crash recovery.
+- Limits must be positive safe integers. The byte cap includes the newline and UTF-8 encoding. Oversized events are rejected. At most one upload and one further batch are held. A full buffer during an upload rejects new work. Zero or Infinity disables periodic flushing.
+- A rejected PUT pauses admission, stops automatic uploads and rejects drains. Inspect `archive.pendingReview()` in a privileged handler. It returns reviewId, key and body. Protect this sensitive content. The optional onPutError hook receives a generic error, key and event snapshots.
+- After authorization and reconciliation, await `archive.resolve({reviewId, actor, reason, decision})` with confirm or retry. The optional onReview hook runs before either action. A retry reuses the exact key and bytes. Another failure requires a fresh review. Drain the archive directly after review, including when the parent logger already closed.
+- A failed custom key generator leaves the batch buffered and causes manual flush to reject before any PUT. Use a unique key function. Default keys contain a UTC timestamp and random suffix. Do not infer a total order from ties.
 
 ## License
 

@@ -165,6 +165,11 @@ registered on the parent app, not just routes defined on the plugin.
   per-prefix scoping.
 - **Sampling** — every request emits. Audit isn't a place to sample.
 
+
+## Audit 0.3
+
+The after-response hook preserves the HTTP result. Set onAuditFailure to observe the phase (append or redact) without exposing the request or exception. A redaction error skips unsafe output. A failed append also surfaces when draining Audit. Never repeat a completed business operation on an audit error. For mandatory transactional records, stage an outbox intent inside the business transaction. An after-response hook cannot roll back an already committed operation.
+
 ## License
 
 Apache 2.0. Substrate-adjacent — rides

@@ -227,6 +227,13 @@ bun test
 
 Override the DSN via `AUDIT_PG_TEST_URL` to point at your own Postgres.
 
+
+## Migration to 0.4
+
+Audit 0.3 reports failed appends to the caller. Handle partial delivery and reconcile uncertain writes before replay. A standalone INSERT through this sink is separate from the business commit. For atomic staging, use [Audit's PostgreSQL outbox](https://github.com/absolutejs/audit#durable-delivery-with-postgresql) with the transaction client and its own table.
+
+Kind filters are literal case-sensitive substrings across both drivers. Percent and underscore are ordinary characters. The SQL tag requires unsafe() for validated table identifiers. List limits must be positive integers up to 10,000 for the tagged client and 1,000 for Drizzle. Failed schema initialization can be retried on the next operation.
+
 ## License
 
 Apache 2.0. Substrate-adjacent: this adapter only has value

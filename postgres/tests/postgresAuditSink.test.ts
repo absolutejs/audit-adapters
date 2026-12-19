@@ -42,6 +42,15 @@ afterEach(async () => {
 describe.skipIf(PG_URL === undefined)(
   "createPostgresAuditSink — 0.0.1 (real PG)",
   () => {
+    test("accepts required Audit fanout and matches literal kind punctuation", async () => {
+      const sink = createPostgresAuditSink({ sql, table: TEST_TABLE });
+      const audit = createAudit({ sinks: [sink] });
+      await audit.append({ kind: "a%b" });
+      await audit.append({ kind: "axb" });
+      expect(await sink.list!({ kind: "%" })).toHaveLength(1);
+      await expect(Promise.resolve(sink.list!({ limit: 0 }))).rejects.toThrow();
+      await audit.close();
+    });
     test("append + list round-trip", async () => {
       const sink = createPostgresAuditSink({ sql, table: TEST_TABLE });
       await sink.append({ at: 1000, kind: "auth.login", actor: "alice" });

@@ -21,25 +21,10 @@
  *   - **Close**: `await sink.close()` drains the buffer + clears the
  *     interval timer.
  *
- * **Tamper-evidence works across batches automatically.** The integrity
- * chain (`@absolutejs/audit`'s `withIntegrity()`) computes a hash on
- * every `append()` against the prior event's hash. The S3 sink only
- * buffers + flushes — it doesn't touch the chain. So events split
- * across multiple JSONL files still verify end-to-end via `verifyChain`.
- *
- * **No `list` / `prune`** by design. Reading audit logs out of S3 is a
- * separate operation (Athena, `s3 ls`, etc.); enforcing retention is
- * S3 lifecycle policies. The sink is write-only — pair with a
- * `memorySink` (hot tail for queries) or `audit-postgres` (queryable
- * durable companion) when the host needs `list`.
- *
- * **Crash safety.** Unflushed events are lost on process kill. For
- * stricter durability, pair with a synchronous sink (Postgres) for
- * critical events; the S3 sink is the long-term archive, not the
- * source of truth between flushes. Lower `flushIntervalMs` to shrink
- * the loss window at the cost of more S3 PUTs.
+ * Required Audit destinations flush before acceptance. For durable delivery,
+ * use s3AuditDelivery with the transactional outbox.
  */
-import type { AuditEvent, AuditSink } from '@absolutejs/audit';
+import type { AuditEvent, AuditSink, AuditEnvelope } from '@absolutejs/audit';
 
 /**
  * The single S3 operation the sink needs. Implement against your
@@ -93,10 +78,9 @@ export type CreateS3AuditSinkOptions = {
 	 */
 	flushIntervalMs?: number;
 	/**
-	 * Called when a PUT fails. Default `console.error`. The batch is
-	 * NOT retried automatically — wire your own retry queue via this
-	 * hook if you need at-least-once.
+	 * A failed PUT pauses the sink. Use pendingReview and resolve after reconciliation.
 	 */
+	onReview?: (decision: S3Decision, key: string) => void | Promise<void>;
 	onPutError?: (error: unknown, key: string, events: AuditEvent[]) => void;
 	/** Override `Date.now` for tests. */
 	clock?: () => number;
@@ -106,7 +90,8 @@ const TWO = 2;
 const FOUR = 4;
 const TEN = 10;
 
-const pad = (n: number, width: number): string => String(n).padStart(width, '0');
+const pad = (n: number, width: number): string =>
+	String(n).padStart(width, '0');
 
 /**
  * Default object-key generator. Produces lexically-sortable keys of
@@ -121,11 +106,7 @@ export const defaultKeyFor =
 		const date = new Date(params.batchStart);
 		const datePart = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1, TWO)}-${pad(date.getUTCDate(), TWO)}`;
 		const timePart = `${pad(date.getUTCHours(), TWO)}-${pad(date.getUTCMinutes(), TWO)}-${pad(date.getUTCSeconds(), TWO)}.${pad(date.getUTCMilliseconds(), 3)}`;
-		// 8 hex chars of randomness — collision probability is
-		// negligible for two flushes at the same millisecond.
-		const rand = Math.floor(Math.random() * 0xffffffff)
-			.toString(16)
-			.padStart(8, '0');
+		const rand = crypto.randomUUID().replaceAll('-', '');
 		return `${prefix}${datePart}/${timePart}-${rand}.jsonl`;
 	};
 
@@ -138,120 +119,198 @@ const DEFAULTS = {
 
 const CONTENT_TYPE = 'application/x-ndjson';
 
+export type S3Incident = { key: string; body: string; reviewId: string };
+export type S3Decision = {
+	reviewId: string;
+	decision: 'confirm' | 'retry';
+	actor: string;
+	reason: string;
+};
+export type S3AuditSink = AuditSink & {
+	pendingReview: () => S3Incident | undefined;
+	resolve: (review: S3Decision) => Promise<void>;
+};
+function valid(v: unknown): v is string {
+	return typeof v === 'string' && !!v.trim() && !v.includes('\0');
+}
+function checkKey(key: string) {
+	if (!valid(key) || Buffer.byteLength(key) > 1024)
+		throw TypeError('Invalid S3 key');
+	return key;
+}
+/** Stable UTF-8 object identity for use with the durable Audit outbox. */
+export function auditObjectKey({
+	tenant,
+	destination,
+	eventId
+}: Pick<AuditEnvelope, 'tenant' | 'destination' | 'eventId'>) {
+	const parts = [tenant, destination, eventId];
+	if (!parts.every(valid)) throw TypeError('Invalid S3 delivery identity');
+	return checkKey(
+		'audit/outbox/v1/' +
+			parts.map((s) => 'id-' + encodeURIComponent(s)).join('/') +
+			'.jsonl'
+	);
+}
+export function s3AuditDelivery(put: S3PutFn) {
+	if (typeof put !== 'function') throw TypeError('Supply an S3 PUT');
+	return async (envelope: AuditEnvelope) => {
+		await put(auditObjectKey(envelope), envelope.body, CONTENT_TYPE);
+	};
+}
 export const createS3AuditSink = (
 	options: CreateS3AuditSinkOptions
-): AuditSink => {
-	const prefix = options.prefix ?? DEFAULTS.prefix;
-	const maxBatchSize = options.maxBatchSize ?? DEFAULTS.maxBatchSize;
-	const maxBatchBytes = options.maxBatchBytes ?? DEFAULTS.maxBatchBytes;
-	const flushIntervalMs =
-		options.flushIntervalMs ?? DEFAULTS.flushIntervalMs;
-	const keyFor = options.keyFor ?? defaultKeyFor(prefix);
-	const clock = options.clock ?? Date.now;
-	const onPutError =
-		options.onPutError ??
-		((error, key) =>
-			console.error(`[audit-s3] PUT failed for "${key}":`, error));
-	const { put } = options;
-
-	type Buffered = { event: AuditEvent; line: string; bytes: number };
-	let buffer: Buffered[] = [];
-	let bufferedBytes = 0;
-	let closed = false;
-	// A single in-flight flush chain so concurrent flush() calls don't
-	// race on `buffer`. Each flush takes a SNAPSHOT of the buffer and
-	// clears it synchronously before the PUT awaits.
-	let flushChain: Promise<void> = Promise.resolve();
-	let timer: ReturnType<typeof setInterval> | undefined;
-
-	const doFlush = async (): Promise<void> => {
-		if (buffer.length === 0) return;
-		// Snapshot + clear synchronously. New appends during the PUT
-		// land in a fresh buffer that flushes on the next trigger.
-		const snapshot = buffer;
-		buffer = [];
-		bufferedBytes = 0;
-		const events = snapshot.map((b) => b.event);
-		const body = snapshot.map((b) => b.line).join('\n') + '\n';
-		const batchStart = events[0]!.at;
-		const batchEnd = events[events.length - 1]!.at;
-		const key = keyFor({
-			batchEnd,
-			batchStart,
-			eventCount: events.length
-		});
+): S3AuditSink => {
+	const {
+		put,
+		prefix = DEFAULTS.prefix,
+		maxBatchSize = DEFAULTS.maxBatchSize,
+		maxBatchBytes = DEFAULTS.maxBatchBytes,
+		flushIntervalMs = DEFAULTS.flushIntervalMs,
+		keyFor = defaultKeyFor(prefix),
+		onPutError,
+		onReview
+	} = options;
+	for (const f of [put, keyFor])
+		if (typeof f !== 'function') throw TypeError('Missing S3 callback');
+	for (const f of [onPutError, onReview, options.clock])
+		if (f !== undefined && typeof f !== 'function')
+			throw TypeError('Invalid S3 callback');
+	if (
+		typeof prefix !== 'string' ||
+		![maxBatchSize, maxBatchBytes].every(
+			(n) => Number.isSafeInteger(n) && n > 0
+		) ||
+		!(
+			flushIntervalMs === Infinity ||
+			(Number.isSafeInteger(flushIntervalMs) &&
+				flushIntervalMs >= 0 &&
+				flushIntervalMs <= 2147483647)
+		)
+	)
+		throw TypeError('Invalid S3 buffer settings');
+	let lines: string[] = [],
+		bytes = 0,
+		first = 0,
+		last = 0;
+	let closed = false,
+		review: S3Incident | undefined,
+		reviewing = false;
+	let active: Promise<void> | undefined;
+	function assertReady() {
+		if (review || reviewing) throw Error('S3 upload requires review');
+	}
+	async function upload(key: string, body: string) {
 		try {
 			await put(key, body, CONTENT_TYPE);
-		} catch (error) {
-			onPutError(error, key, events);
-		}
-	};
-
-	// Chain flushes so a concurrent flush waits for the prior one. A
-	// throw doesn't poison the chain — `doFlush` already catches via
-	// `onPutError`.
-	const flush = (): Promise<void> => {
-		const next = flushChain.then(() => doFlush());
-		flushChain = next.catch(() => {});
-		return next;
-	};
-
-	// Initialize the periodic timer if enabled. `unref()` lets the
-	// process exit even if the timer is pending — flushes during
-	// shutdown go through `close()` which awaits the final flush.
-	if (
-		flushIntervalMs > 0 &&
-		Number.isFinite(flushIntervalMs) &&
-		typeof setInterval !== 'undefined'
-	) {
-		timer = setInterval(() => {
-			void flush();
-		}, flushIntervalMs);
-		// In Node/Bun, `unref()` exists on the returned Timer object.
-		if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
-			(timer as { unref: () => void }).unref();
+		} catch {
+			review = { key, body, reviewId: crypto.randomUUID() };
+			const error = Error('S3 upload requires review');
+			try {
+				if (onPutError)
+					void Promise.resolve(
+						onPutError(
+							error,
+							key,
+							body
+								.trimEnd()
+								.split('\n')
+								.map((line) => JSON.parse(line))
+						)
+					).catch(() => {});
+				else console.error('[audit-s3] upload requires review');
+			} catch {}
+			throw error;
 		}
 	}
-
+	function submit() {
+		if (active) return active;
+		if (!lines.length) return Promise.resolve();
+		const key = checkKey(
+			keyFor({ eventCount: lines.length, batchStart: first, batchEnd: last })
+		);
+		const body = lines.join('');
+		lines = [];
+		bytes = 0;
+		active = Promise.resolve()
+			.then(() => upload(key, body))
+			.finally(() => {
+				active = undefined;
+			});
+		return active;
+	}
+	async function flush() {
+		assertReady();
+		if (active) await active;
+		assertReady();
+		if (lines.length) await submit();
+	}
+	const timer =
+		flushIntervalMs > 0 && Number.isFinite(flushIntervalMs)
+			? setInterval(() => {
+					if (!active && !review && !reviewing && lines.length)
+						void flush().catch(() => {});
+				}, flushIntervalMs)
+			: undefined;
+	timer?.unref?.();
 	return {
-		append: (event) => {
-			if (closed) {
-				throw new Error('[audit-s3] sink is closed');
-			}
-			const line = JSON.stringify(event);
-			const bytes = line.length + 1; // +1 for the newline
-			buffer.push({ bytes, event, line });
-			bufferedBytes += bytes;
-			// Synchronous size-based trigger. Fire-and-forget the flush;
-			// `flush()` is chained so the next size trigger queues behind
-			// the in-flight PUT instead of racing.
+		name: 's3',
+		append(event) {
+			if (closed) throw Error('S3 sink is closed');
+			assertReady();
 			if (
-				buffer.length >= maxBatchSize ||
-				bufferedBytes >= maxBatchBytes
-			) {
-				void flush();
+				!Number.isSafeInteger(event.at) ||
+				event.at < 0 ||
+				event.at > 8640000000000000 ||
+				!valid(event.kind)
+			)
+				throw TypeError('Invalid audit event');
+			const line = JSON.stringify(event) + '\n',
+				size = Buffer.byteLength(line);
+			if (size > maxBatchBytes)
+				throw Error('Audit event exceeds maxBatchBytes');
+			let earlier: Promise<void> | undefined;
+			if (lines.length >= maxBatchSize || bytes + size > maxBatchBytes) {
+				if (active) throw Error('Audit S3 buffer full');
+				earlier = submit();
 			}
+			if (!lines.length) first = event.at;
+			last = event.at;
+			lines.push(line);
+			bytes += size;
+			if (lines.length >= maxBatchSize || bytes >= maxBatchBytes)
+				return flush();
+			return earlier;
 		},
+		flush,
 		close: async () => {
-			if (closed) return;
 			closed = true;
-			if (timer !== undefined) {
-				clearInterval(timer);
-				timer = undefined;
+			clearInterval(timer);
+			await flush();
+		},
+		pendingReview: () => review && { ...review },
+		async resolve(input) {
+			const r = { ...input };
+			if (
+				active ||
+				reviewing ||
+				!review ||
+				r.reviewId !== review.reviewId ||
+				!valid(r.actor) ||
+				!valid(r.reason) ||
+				!['retry', 'confirm'].includes(r.decision)
+			)
+				throw Error('Invalid or stale S3 review');
+			const { key, body } = review;
+			reviewing = true;
+			try {
+				await onReview?.({ ...r }, key);
+				if (r.decision === 'retry') await upload(key, body);
+				review = undefined;
+			} finally {
+				reviewing = false;
 			}
-			// Final flush — wait for any pending flush PLUS one more so
-			// the buffer drains.
-			await flush();
-			await flushChain;
-		},
-		flush: async () => {
-			await flush();
-		},
-		name: 's3'
+		}
 	};
 };
-
-// `clock` is currently only available through the option, not exposed
-// in the returned API. Reserve the export in case a tested-driven user
-// needs it via the default keyFor.
 export { DEFAULTS as S3_AUDIT_SINK_DEFAULTS };

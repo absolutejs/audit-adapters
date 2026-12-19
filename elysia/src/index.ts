@@ -65,17 +65,17 @@ export type AuditElysiaActorResolver = (
 	context: ElysiaRequestContext
 ) => string | undefined | Promise<string | undefined>;
 
-export type AuditElysiaRedactor = (
-	event: {
-		method: string;
-		path: string;
-		status: number;
-		durationMs: number;
-		headers: Record<string, string | undefined>;
-	}
-) => Record<string, unknown> | undefined;
+export type AuditElysiaRedactor = (event: {
+	method: string;
+	path: string;
+	status: number;
+	durationMs: number;
+	headers: Record<string, string | undefined>;
+}) => Record<string, unknown> | undefined;
 
 export type AuditElysiaOptions = {
+	/** After-response observer. Receives no request or error contents. */
+	onAuditFailure?: (phase: 'redact' | 'append') => void;
 	/** The audit log to append every request event to. */
 	audit: Audit;
 	/**
@@ -91,9 +91,7 @@ export type AuditElysiaOptions = {
 	 * Evaluated before per-request state allocation. Throwing fails closed: the
 	 * request is audited.
 	 */
-	exclude?: (
-		context: ElysiaRequestContext
-	) => boolean | Promise<boolean>;
+	exclude?: (context: ElysiaRequestContext) => boolean | Promise<boolean>;
 	/**
 	 * Build the `metadata` payload of the audit event. Default:
 	 * `{ requestId, durationMs }`. Return `undefined` to omit
@@ -133,9 +131,7 @@ export type AuditElysiaOptions = {
 const DEFAULT_KIND = 'http.request';
 const DEFAULT_REQUEST_ID_HEADER = 'x-request-id';
 
-const safeHeaders = (
-	headers: unknown
-): Record<string, string | undefined> => {
+const safeHeaders = (headers: unknown): Record<string, string | undefined> => {
 	if (
 		headers === null ||
 		headers === undefined ||
@@ -163,119 +159,143 @@ const coerceStatus = (value: number | string | undefined): number => {
 };
 
 export const auditElysia = (options: AuditElysiaOptions) => {
+	if (typeof options?.audit?.append !== 'function')
+		throw TypeError('Supply an audit handle');
+	for (const fn of [
+		options.onAuditFailure,
+		options.actor,
+		options.exclude,
+		options.redact
+	])
+		if (fn !== undefined && typeof fn !== 'function')
+			throw TypeError('Invalid audit hook');
+	const failed = (phase: 'redact' | 'append') => {
+		try {
+			if (options.onAuditFailure)
+				void Promise.resolve(options.onAuditFailure(phase)).catch(() => {});
+			else console.warn('[audit-elysia] ' + phase + ' failed');
+		} catch {}
+	};
 	const kind = options.kind ?? DEFAULT_KIND;
 	const requestIdHeader =
 		options.requestIdHeader === undefined
 			? DEFAULT_REQUEST_ID_HEADER
 			: options.requestIdHeader;
-	const { audit, actor, exclude, redact, correlateOtelTraceId = false } = options;
+	const {
+		audit,
+		actor,
+		exclude,
+		redact,
+		correlateOtelTraceId = false
+	} = options;
 
 	// Per-request state keyed by the Request object. WeakMap so entries
 	// drop automatically once the Request is no longer referenced.
 	const stateByRequest = new WeakMap<Request, RequestState>();
 
-	return new Elysia({ name: '@absolutejs/audit-elysia' })
-		.onRequest(async (ctx) => {
-			if (exclude !== undefined) {
-				try {
-					if (await exclude(ctx as unknown as ElysiaRequestContext)) return;
-				} catch {
-					// Filtering is a compliance boundary: fail closed and audit.
+	return (
+		new Elysia({ name: '@absolutejs/audit-elysia' })
+			.onRequest(async (ctx) => {
+				if (exclude !== undefined) {
+					try {
+						if (await exclude(ctx as unknown as ElysiaRequestContext)) return;
+					} catch {
+						// Filtering is a compliance boundary: fail closed and audit.
+					}
 				}
-			}
-			const headers = ctx.request.headers;
-			const fromHeader =
-				requestIdHeader !== null
-					? (headers.get(requestIdHeader) ?? undefined)
-					: undefined;
-			const requestId =
-				fromHeader && fromHeader.length > 0
-					? fromHeader
-					: crypto.randomUUID();
-			stateByRequest.set(ctx.request, {
-				requestId,
-				startedAt: Date.now()
-			});
-		})
-		.onAfterResponse('global', async (ctx) => {
-			const state = stateByRequest.get(ctx.request);
-			if (state === undefined) return;
-			stateByRequest.delete(ctx.request);
-			const now = Date.now();
-			const durationMs = now - state.startedAt;
-			const url = new URL(
-				ctx.request.url,
-				'http://localhost' // base; ignored if url is absolute
-			);
-			const path =
-				(ctx as unknown as { path?: string }).path ??
-				(ctx as unknown as { route?: string }).route ??
-				url.pathname;
-			const responseValue = (ctx as unknown as { responseValue?: unknown })
-				.responseValue;
-			const status =
-				responseValue instanceof Response
-					? responseValue.status
-					: coerceStatus(
-							(ctx as unknown as { set?: { status?: number | string } })
-								.set?.status
-						);
-			const headers = safeHeaders(ctx.request.headers);
-			const method = ctx.request.method;
+				const headers = ctx.request.headers;
+				const fromHeader =
+					requestIdHeader !== null
+						? (headers.get(requestIdHeader) ?? undefined)
+						: undefined;
+				const requestId =
+					fromHeader && fromHeader.length > 0
+						? fromHeader
+						: crypto.randomUUID();
+				stateByRequest.set(ctx.request, {
+					requestId,
+					startedAt: Date.now()
+				});
+			})
+			.onAfterResponse('global', async (ctx) => {
+				const state = stateByRequest.get(ctx.request);
+				if (state === undefined) return;
+				stateByRequest.delete(ctx.request);
+				const now = Date.now();
+				const durationMs = now - state.startedAt;
+				const url = new URL(
+					ctx.request.url,
+					'http://localhost' // base; ignored if url is absolute
+				);
+				const path =
+					(ctx as unknown as { path?: string }).path ??
+					(ctx as unknown as { route?: string }).route ??
+					url.pathname;
+				const responseValue = (ctx as unknown as { responseValue?: unknown })
+					.responseValue;
+				const status =
+					responseValue instanceof Response
+						? responseValue.status
+						: coerceStatus(
+								(ctx as unknown as { set?: { status?: number | string } }).set
+									?.status
+							);
+				const headers = safeHeaders(ctx.request.headers);
+				const method = ctx.request.method;
 
-			let resolvedActor: string | undefined;
-			if (actor !== undefined) {
-				try {
-					resolvedActor = await actor(
-						ctx as unknown as ElysiaRequestContext
-					);
-				} catch {
-					resolvedActor = undefined;
+				let resolvedActor: string | undefined;
+				if (actor !== undefined) {
+					try {
+						resolvedActor = await actor(ctx as unknown as ElysiaRequestContext);
+					} catch {
+						resolvedActor = undefined;
+					}
 				}
-			}
 
-			const baseMetadata: Record<string, unknown> = {
-				durationMs,
-				requestId: state.requestId
-			};
-
-			let metadata: Record<string, unknown> | undefined = baseMetadata;
-			if (redact !== undefined) {
-				const result = redact({
+				const baseMetadata: Record<string, unknown> = {
 					durationMs,
-					headers,
-					method,
-					path,
-					status
-				});
-				metadata = result;
-			}
+					requestId: state.requestId
+				};
 
-			if (correlateOtelTraceId) {
-				const traceId = await readActiveTraceId();
-				if (traceId !== undefined) {
-					metadata = { ...(metadata ?? {}), traceId };
+				let metadata: Record<string, unknown> | undefined = baseMetadata;
+				if (redact !== undefined) {
+					try {
+						const result = await redact({
+							durationMs,
+							headers,
+							method,
+							path,
+							status
+						});
+						metadata = result;
+					} catch {
+						failed('redact');
+						return;
+					}
 				}
-			}
 
-			try {
-				await audit.append({
-					at: now,
-					...(resolvedActor !== undefined
-						? { actor: resolvedActor }
-						: {}),
-					kind: `${kind}.${status >= 500 ? 'error' : status >= 400 ? 'client_error' : 'ok'}`,
-					target: `${method} ${path}`,
-					...(metadata !== undefined ? { metadata } : {})
-				});
-			} catch {
-				// Audit append failures are swallowed at the plugin
-				// boundary — they must NOT crash the response. The
-				// audit's own error hook will have fired already.
-			}
-		})
-		// Promote the hooks to global scope so they fire for every
-		// request the parent Elysia instance handles, not just routes
-		// defined on the plugin itself.
-		.as('global');
+				if (correlateOtelTraceId) {
+					const traceId = await readActiveTraceId();
+					if (traceId !== undefined) {
+						metadata = { ...(metadata ?? {}), traceId };
+					}
+				}
+
+				try {
+					await audit.append({
+						at: now,
+						...(resolvedActor !== undefined ? { actor: resolvedActor } : {}),
+						kind: `${kind}.${status >= 500 ? 'error' : status >= 400 ? 'client_error' : 'ok'}`,
+						target: `${method} ${path}`,
+						...(metadata !== undefined ? { metadata } : {})
+					});
+				} catch {
+					failed('append');
+				}
+			})
+			// Promote the hooks to global scope so they fire for every
+			// request the parent Elysia instance handles, not just routes
+			// defined on the plugin itself.
+			.as('global')
+	);
 };

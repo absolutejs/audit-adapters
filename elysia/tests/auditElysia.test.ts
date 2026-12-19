@@ -1,10 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Elysia } from 'elysia';
-import {
-	createAudit,
-	memorySink,
-	type AuditEvent
-} from '@absolutejs/audit';
+import { createAudit, memorySink, type AuditEvent } from '@absolutejs/audit';
 import { auditElysia } from '../src/index';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
@@ -16,9 +12,7 @@ const setupApp = (
 	app: Elysia;
 	sink: ReturnType<typeof memorySink>;
 } => {
-	const sink = options.audit
-		? null
-		: memorySink({ max: 100 });
+	const sink = options.audit ? null : memorySink({ max: 100 });
 	const audit = options.audit ?? createAudit({ sinks: [sink!] });
 	const plugin = auditElysia({ ...options, audit });
 	let app = new Elysia().use(plugin);
@@ -65,11 +59,9 @@ describe('auditElysia — basic emission', () => {
 	test('emits http.request.error for 5xx (handler throws)', async () => {
 		const sink = memorySink();
 		const audit = createAudit({ sinks: [sink] });
-		const app = new Elysia()
-			.use(auditElysia({ audit }))
-			.get('/boom', () => {
-				throw new Error('kaboom');
-			});
+		const app = new Elysia().use(auditElysia({ audit })).get('/boom', () => {
+			throw new Error('kaboom');
+		});
 		await app.handle(new Request('http://localhost/boom'));
 		await settle();
 		const events = (await sink.list?.()) ?? [];
@@ -87,9 +79,7 @@ describe('auditElysia — basic emission', () => {
 			.post('/c', () => 'c');
 		await app.handle(new Request('http://localhost/a'));
 		await app.handle(new Request('http://localhost/b'));
-		await app.handle(
-			new Request('http://localhost/c', { method: 'POST' })
-		);
+		await app.handle(new Request('http://localhost/c', { method: 'POST' }));
 		await settle();
 		const events = (await sink.list?.()) ?? [];
 		expect(events.map((event) => event.target)).toEqual([
@@ -104,9 +94,7 @@ describe('auditElysia — requestId', () => {
 	test('extracts requestId from x-request-id header when present', async () => {
 		const sink = memorySink();
 		const audit = createAudit({ sinks: [sink] });
-		const app = new Elysia()
-			.use(auditElysia({ audit }))
-			.get('/', () => 'ok');
+		const app = new Elysia().use(auditElysia({ audit })).get('/', () => 'ok');
 		await app.handle(
 			new Request('http://localhost/', {
 				headers: { 'x-request-id': 'req-from-client-abc' }
@@ -120,9 +108,7 @@ describe('auditElysia — requestId', () => {
 	test('mints a uuid when header is absent', async () => {
 		const sink = memorySink();
 		const audit = createAudit({ sinks: [sink] });
-		const app = new Elysia()
-			.use(auditElysia({ audit }))
-			.get('/', () => 'ok');
+		const app = new Elysia().use(auditElysia({ audit })).get('/', () => 'ok');
 		await app.handle(new Request('http://localhost/'));
 		await settle();
 		const events = (await sink.list?.()) ?? [];
@@ -151,9 +137,7 @@ describe('auditElysia — requestId', () => {
 		const sink = memorySink();
 		const audit = createAudit({ sinks: [sink] });
 		const app = new Elysia()
-			.use(
-				auditElysia({ audit, requestIdHeader: 'x-trace-id' })
-			)
+			.use(auditElysia({ audit, requestIdHeader: 'x-trace-id' }))
 			.get('/', () => 'ok');
 		await app.handle(
 			new Request('http://localhost/', {
@@ -173,8 +157,7 @@ describe('auditElysia — actor resolver', () => {
 		const app = new Elysia()
 			.use(
 				auditElysia({
-					actor: (ctx) =>
-						ctx.request.headers.get('x-user-id') ?? undefined,
+					actor: (ctx) => ctx.request.headers.get('x-user-id') ?? undefined,
 					audit
 				})
 			)
@@ -305,7 +288,7 @@ describe('auditElysia — redact + custom kind', () => {
 
 describe('auditElysia — failure isolation', () => {
 	test('a failing audit sink does not break the response', async () => {
-		const sink: AuditEvent[] = [];
+		const failures: string[] = [];
 		const audit = createAudit({
 			onError: () => {
 				/* swallow */
@@ -320,12 +303,48 @@ describe('auditElysia — failure isolation', () => {
 			]
 		});
 		const app = new Elysia()
-			.use(auditElysia({ audit }))
+			.use(
+				auditElysia({
+					audit,
+					onAuditFailure: (phase) => {
+						failures.push(phase);
+						throw Error();
+					}
+				})
+			)
 			.get('/', () => 'still-works');
 		const res = await app.handle(new Request('http://localhost/'));
 		expect(res.status).toBe(200);
 		expect(await res.text()).toBe('still-works');
 		// Sanity: we have a stable response even if audit pipeline collapsed.
-		expect(sink).toHaveLength(0);
+		for (let i = 0; i < 50 && !failures.length; i++) await Bun.sleep(5);
+		expect(failures).toEqual(['append']);
+		await expect(audit.flush()).rejects.toMatchObject({ reason: 'drain' });
 	});
+});
+
+test('redaction failure signals the phase without writing unredacted metadata', async () => {
+	const sink = memorySink();
+	const audit = createAudit({ sinks: [sink] });
+	const failures: string[] = [];
+	const app = new Elysia()
+		.use(
+			auditElysia({
+				audit,
+				redact() {
+					throw Error('private');
+				},
+				onAuditFailure: async (phase) => {
+					failures.push(phase);
+					throw Error('private');
+				}
+			})
+		)
+		.get('/', () => 'ok');
+	const response = await app.handle(new Request('http://localhost/'));
+	expect(await response.text()).toBe('ok');
+	for (let i = 0; i < 50 && !failures.length; i++) await Bun.sleep(5);
+	expect(failures).toEqual(['redact']);
+	expect(await sink.list!()).toEqual([]);
+	await audit.close();
 });

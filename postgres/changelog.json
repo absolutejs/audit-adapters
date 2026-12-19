@@ -5,6 +5,24 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "See the adapter README. Validate query limits and pass literal kind substrings.",
+						"manual": true
+					},
+					"summary": "Support Audit 0.3, enforce positive bounded query limits and match kind filters literally across drivers.",
+					"symbols": [
+						"createPostgresAuditSink",
+						"createDrizzleAuditSink"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.4.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Exported Drizzle tables are assignable to drizzle-orm rc.6 PgTable again (rc.5 added the isAlias table config field), and Drizzle metadata is stored as a native JSONB object on postgres.js: it is no longer pre-stringified, which under drizzle-orm rc.5+ stored a JSONB string. Rows stored as strings by earlier releases still read back as objects",
 					"symbols": [

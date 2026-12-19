@@ -5,7 +5,11 @@ import {
 	withIntegrity,
 	type AuditEvent
 } from '@absolutejs/audit';
-import { createS3AuditSink, defaultKeyFor } from '../src/index';
+import {
+	s3AuditDelivery,
+	createS3AuditSink,
+	defaultKeyFor
+} from '../src/index';
 
 const makeMockPut = () => {
 	const puts: { key: string; body: string; contentType: string }[] = [];
@@ -182,9 +186,9 @@ describe('integrity chain survives batch boundaries', () => {
 		});
 		const sink = withIntegrity(s3Sink, { secret: 'k' });
 		const audit = createAudit({ sinks: [sink] });
-		// 12 events → 3 batches (5 + 5 + 2 on close).
+		// Required deliveries flush per event. Preserve acceptance order.
 		for (let i = 0; i < 12; i++) {
-			await audit.append({ kind: `evt-${i}` });
+			await audit.append({ at: i, kind: `evt-${i}` });
 		}
 		await audit.close();
 		// Re-assemble the chain from the JSONL files in lexical-sort
@@ -197,37 +201,141 @@ describe('integrity chain survives batch boundaries', () => {
 	});
 });
 
-describe('onPutError — failures don\'t lose subsequent appends', () => {
-	test('a failed flush keeps the sink usable; new appends still buffer', async () => {
-		const errors: { error: unknown; key: string; events: AuditEvent[] }[] =
-			[];
-		let firstCall = true;
-		const put: typeof errors extends never ? never : Parameters<typeof createS3AuditSink>[0]['put'] = async (
-			_key,
-			_body,
-			_contentType
-		) => {
-			if (firstCall) {
-				firstCall = false;
-				throw new Error('throttled');
-			}
-		};
-		const sink = createS3AuditSink({
-			flushIntervalMs: 0,
-			maxBatchSize: 1000,
-			onPutError: (error, key, events) => {
-				errors.push({ error, events, key });
-			},
-			put
-		});
-		await sink.append({ at: 1, kind: 'lost' });
-		await sink.flush?.();
-		expect(errors).toHaveLength(1);
-		expect((errors[0]!.error as Error).message).toBe('throttled');
-		// New appends still work.
-		await sink.append({ at: 2, kind: 'ok' });
-		await sink.flush?.();
-		// First batch was lost (no retry); second batch went through fine.
-		expect(errors).toHaveLength(1);
+test('retains exact bytes and rejects concurrent reviews and stale decisions', async () => {
+	const calls: string[][] = [];
+	const reviews: string[] = [];
+	const sink = createS3AuditSink({
+		flushIntervalMs: 0,
+		onPutError: () => {
+			throw Error();
+		},
+		onReview: (r) => {
+			reviews.push(r.actor);
+		},
+		put: async (k, b) => {
+			calls.push([k, b]);
+			if (calls.length <= 2) throw Error('uncertain');
+		}
 	});
+	const event = { at: 1, kind: 'lost' };
+	await sink.append(event);
+	event.kind = 'changed';
+	await expect(sink.flush!() as Promise<void>).rejects.toThrow('review');
+	expect(() => sink.append(event)).toThrow('review');
+	await expect(sink.close!() as Promise<void>).rejects.toThrow('review');
+	expect(calls).toHaveLength(1);
+	const r = {
+		reviewId: sink.pendingReview()!.reviewId,
+		actor: 'op',
+		reason: 'verified absent',
+		decision: 'retry' as const
+	};
+	const first = sink.resolve(r);
+	await expect(sink.resolve(r)).rejects.toThrow();
+	await expect(first).rejects.toThrow();
+	await expect(sink.resolve(r)).rejects.toThrow();
+	await sink.resolve({ ...r, reviewId: sink.pendingReview()!.reviewId });
+	expect(calls[0]).toEqual(calls[1]);
+	expect(calls[0]).toEqual(calls[2]);
+	expect(calls[0]![1]).toContain('lost');
+	expect(sink.pendingReview()).toBeUndefined();
+	expect(reviews).toEqual(['op', 'op']);
+	await sink.close!();
+});
+test('timer error requires confirmation and never retries automatically', async () => {
+	let attempts = 0;
+	const sink = createS3AuditSink({
+		flushIntervalMs: 5,
+		put: async () => {
+			attempts++;
+			throw Error();
+		},
+		onPutError: () => {}
+	});
+	await sink.append({ at: 1, kind: 'timer' });
+	for (let i = 0; i < 50 && !sink.pendingReview(); i++) await Bun.sleep(10);
+	await Bun.sleep(20);
+	await sink.resolve({
+		reviewId: sink.pendingReview()!.reviewId,
+		actor: 'op',
+		reason: 'receipt',
+		decision: 'confirm'
+	});
+	await sink.close!();
+	expect(attempts).toBe(1);
+});
+test('validates limits and counts byte length including newline', () => {
+	const put = async () => {};
+	for (const invalid of [-1, 0, NaN, 1.1])
+		expect(() => createS3AuditSink({ put, maxBatchSize: invalid })).toThrow();
+	const event = { at: 1, kind: '雪' };
+	const sink = createS3AuditSink({
+		put,
+		flushIntervalMs: 0,
+		maxBatchBytes: JSON.stringify(event).length + 1
+	});
+	expect(() => sink.append(event)).toThrow('maxBatchBytes');
+});
+
+test('durable delivery repeats the scoped key and exact body after restart', async () => {
+	const { puts, put } = makeMockPut();
+	const envelope = {
+		tenant: 'a/b',
+		destination: 'archive',
+		eventId: 'é',
+		event: { kind: 'x', at: 1 },
+		body: '{"at":1,"kind":"x"}\n'
+	};
+	await s3AuditDelivery(put)(envelope);
+	await s3AuditDelivery(put)(envelope);
+	await s3AuditDelivery(put)({ ...envelope, tenant: 'b' });
+	expect(puts[0]).toEqual(puts[1]);
+	expect(puts[0]!.body).toEqual(envelope.body);
+	expect(puts[0]!.key).not.toEqual(puts[2]!.key);
+});
+test('required Audit fails on uncertain PUT even below the batch threshold', async () => {
+	const sink = createS3AuditSink({
+		flushIntervalMs: 0,
+		put: async () => {
+			throw Error();
+		},
+		onPutError: () => {}
+	});
+	const audit = createAudit({ sinks: [sink], onError: () => {} });
+	await expect(audit.append({ kind: 'test' })).rejects.toMatchObject({
+		reason: 'delivery'
+	});
+	expect(sink.pendingReview()).toBeDefined();
+	await expect(audit.close()).rejects.toMatchObject({ reason: 'drain' });
+});
+
+test('bounds a stalled upload and retains the next batch through review', async () => {
+	let reject!: (e: unknown) => void;
+	const gate = new Promise<void>((_, r) => {
+		reject = r;
+	});
+	const bodies: string[] = [];
+	const sink = createS3AuditSink({
+		maxBatchSize: 1,
+		flushIntervalMs: 0,
+		onPutError() {},
+		put: async (_, body) => {
+			bodies.push(body);
+			if (bodies.length === 1) await gate;
+		}
+	});
+	const one = sink.append({ at: 1, kind: 'a' });
+	const two = sink.append({ at: 2, kind: 'b' });
+	expect(() => sink.append({ at: 3, kind: 'c' })).toThrow('full');
+	reject(Error('lost'));
+	const results = await Promise.allSettled([one, two]);
+	expect(results.map((x) => x.status)).toEqual(['rejected', 'rejected']);
+	await sink.resolve({
+		reviewId: sink.pendingReview()!.reviewId,
+		actor: 'op',
+		reason: 'confirmed',
+		decision: 'confirm'
+	});
+	await sink.close!();
+	expect(bodies.map((x) => JSON.parse(x).kind)).toEqual(['a', 'b']);
 });

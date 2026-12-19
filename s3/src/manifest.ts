@@ -67,7 +67,7 @@ export const manifest = defineManifest<CreateS3AuditSinkOptions>()({
 						default: 5000,
 						description:
 							'How often buffered events are written out, in milliseconds. Events buffered between flushes are lost if the process is killed — lower this to shrink the loss window.',
-						minimum: 100,
+						minimum: 0, maximum:2147483647,
 						title: 'Flush every'
 					})
 				),
@@ -92,6 +92,7 @@ export const manifest = defineManifest<CreateS3AuditSinkOptions>()({
 				code: [
 					'(() => {',
 					'\tconst aws = new S3Client({',
+'\t\tmaxAttempts: 1,',
 					'\t\tcredentials: {',
 					'\t\t\taccessKeyId: ${env.S3_ACCESS_KEY_ID} ?? "",',
 					'\t\t\tsecretAccessKey: ${env.S3_SECRET_ACCESS_KEY} ?? ""',
@@ -103,7 +104,7 @@ export const manifest = defineManifest<CreateS3AuditSinkOptions>()({
 					'\t\tflushIntervalMs: ${settings.flushIntervalMs},',
 					'\t\tprefix: ${settings.prefix},',
 					'\t\tput: async (key, body, contentType) => {',
-					'\t\t\tawait aws.send(new PutObjectCommand({ Body: body, Bucket: ${settings.bucket}, ContentType: contentType, Key: key }));',
+					'\t\t\tawait aws.send(new PutObjectCommand({ Body: body, Bucket: ${settings.bucket}, ContentType: contentType, IfNoneMatch: "*", Key: key }));',
 					'\t\t}',
 					'\t});',
 					'})()'
