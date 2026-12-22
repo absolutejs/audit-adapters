@@ -37,6 +37,7 @@ import type {
   AuditEventFilter,
   AuditSink,
 } from "@absolutejs/audit";
+import { auditFailure, recordAuditCall } from "@absolutejs/audit/health";
 
 export {
   auditBunSqlDrizzleSchema,
@@ -65,6 +66,17 @@ import {
   auditPostgresMigrationPlan,
   runAuditPostgresMigrations,
 } from "./migrations";
+
+/* A stored row that isn't JSON is corrupt data, not a broken database. */
+const parseMetadata = (text: string): Record<string, unknown> => {
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch (cause) {
+    throw auditFailure("invalid", "Stored audit metadata can't be parsed", {
+      cause,
+    });
+  }
+};
 
 /**
  * Minimal subset of `postgres`'s `Sql` type the adapter uses. Declaring
@@ -198,11 +210,24 @@ export const createPostgresAuditSink = (
         // normalize the same way sync-bus-pg's spill path does.
         event.metadata =
           typeof row.metadata === "string"
-            ? (JSON.parse(row.metadata) as Record<string, unknown>)
+            ? parseMetadata(row.metadata)
             : (row.metadata as Record<string, unknown>);
       }
       return event;
     });
+  };
+
+  const prune = async (before: number): Promise<number> => {
+    await ensureSchema();
+    // RETURNING id so the result array length is the deleted
+    // count, portably across postgres-js and Neon serverless
+    // (their DELETE/UPDATE row-count surfaces differ otherwise).
+    const result = await sql<{ id: string }>`
+			DELETE FROM ${sql.unsafe(table)}
+			WHERE at < ${before}
+			RETURNING id
+		`;
+    return result.length;
   };
 
   return {
@@ -221,19 +246,12 @@ export const createPostgresAuditSink = (
 				)
 			`;
     },
-    list: buildList,
+    list: (filter) =>
+      recordAuditCall("reads", `postgres:${table}.list`, () =>
+        buildList(filter),
+      ),
     name: "postgres",
-    prune: async (before) => {
-      await ensureSchema();
-      // RETURNING id so the result array length is the deleted
-      // count, portably across postgres-js and Neon serverless
-      // (their DELETE/UPDATE row-count surfaces differ otherwise).
-      const result = await sql<{ id: string }>`
-				DELETE FROM ${sql.unsafe(table)}
-				WHERE at < ${before}
-				RETURNING id
-			`;
-      return result.length;
-    },
+    prune: (before) =>
+      recordAuditCall("reads", `postgres:${table}.prune`, () => prune(before)),
   };
 };

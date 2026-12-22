@@ -209,6 +209,14 @@ Returns a standard `AuditSink` implementing `append`, `list` (with `kind` /
 - **`metadata` jsonb-as-string fallback.** Some driver setups return jsonb as
   a string; the sink parses on read so callers never see a `string`.
 
+## Health
+
+`list` and `prune` are recorded in the `audit_reads` check of
+`@absolutejs/audit/health`, keyed by sink and table (`postgres:audit_events.list`,
+`drizzle-postgres.prune`). A missing table fails it at once. A stored row whose
+metadata isn't JSON fails as `invalid`. Appends are recorded by
+`@absolutejs/audit` itself.
+
 ## Test setup
 
 The Drizzle adapter's PGlite suite is self-contained:
