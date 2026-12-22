@@ -25,6 +25,12 @@
  * use s3AuditDelivery with the transactional outbox.
  */
 import type { AuditEvent, AuditSink, AuditEnvelope } from '@absolutejs/audit';
+import {
+	auditFailure,
+	auditSinkId,
+	recordAuditFailure,
+	recordAuditSuccess
+} from '@absolutejs/audit/health';
 
 /**
  * The single S3 operation the sink needs. Implement against your
@@ -82,6 +88,11 @@ export type CreateS3AuditSinkOptions = {
 	 */
 	onReview?: (decision: S3Decision, key: string) => void | Promise<void>;
 	onPutError?: (error: unknown, key: string, events: AuditEvent[]) => void;
+	/**
+	 * How long one PUT may take before it counts as failed (and the sink waits
+	 * for review, since it may still have landed). Default 30 seconds.
+	 */
+	putTimeoutMs?: number;
 	/** Override `Date.now` for tests. */
 	clock?: () => number;
 };
@@ -118,6 +129,21 @@ const DEFAULTS = {
 };
 
 const CONTENT_TYPE = 'application/x-ndjson';
+const DEFAULT_PUT_TIMEOUT_MS = 30_000;
+
+/* A PUT that never answers would hold the batch, and every record after it. */
+const withTimeout = (run: Promise<void>, timeoutMs: number) => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			const error = new Error(`S3 PUT timed out after ${timeoutMs} ms`);
+			error.name = 'TimeoutError';
+			reject(error);
+		}, timeoutMs);
+		timer.unref?.();
+	});
+	return Promise.race([run, timeout]).finally(() => clearTimeout(timer));
+};
 
 export type S3Incident = { key: string; body: string; reviewId: string };
 export type S3Decision = {
@@ -169,8 +195,15 @@ export const createS3AuditSink = (
 		flushIntervalMs = DEFAULTS.flushIntervalMs,
 		keyFor = defaultKeyFor(prefix),
 		onPutError,
-		onReview
+		onReview,
+		putTimeoutMs = DEFAULT_PUT_TIMEOUT_MS
 	} = options;
+	if (
+		!Number.isSafeInteger(putTimeoutMs) ||
+		putTimeoutMs < 1 ||
+		putTimeoutMs > 2147483647
+	)
+		throw TypeError('Invalid S3 putTimeoutMs');
 	for (const f of [put, keyFor])
 		if (typeof f !== 'function') throw TypeError('Missing S3 callback');
 	for (const f of [onPutError, onReview, options.clock])
@@ -198,14 +231,20 @@ export const createS3AuditSink = (
 		reviewing = false;
 	let active: Promise<void> | undefined;
 	function assertReady() {
-		if (review || reviewing) throw Error('S3 upload requires review');
+		if (review || reviewing)
+			throw auditFailure('paused', 'S3 upload requires review');
 	}
 	async function upload(key: string, body: string) {
 		try {
-			await put(key, body, CONTENT_TYPE);
-		} catch {
+			await withTimeout(
+				Promise.resolve().then(() => put(key, body, CONTENT_TYPE)),
+				putTimeoutMs
+			);
+		} catch (cause) {
 			review = { key, body, reviewId: crypto.randomUUID() };
-			const error = Error('S3 upload requires review');
+			// The driver's error stays as the cause, so health checks can tell
+			// refused credentials from an unreachable bucket.
+			const error = Error('S3 upload requires review', { cause });
 			try {
 				if (onPutError)
 					void Promise.resolve(
@@ -249,11 +288,15 @@ export const createS3AuditSink = (
 		flushIntervalMs > 0 && Number.isFinite(flushIntervalMs)
 			? setInterval(() => {
 					if (!active && !review && !reviewing && lines.length)
-						void flush().catch(() => {});
+						void flush().then(
+							() => recordAuditSuccess('copies', String(auditSinkId(sink))),
+							(error: unknown) =>
+								recordAuditFailure('copies', String(auditSinkId(sink)), error)
+						);
 				}, flushIntervalMs)
 			: undefined;
 	timer?.unref?.();
-	return {
+	const sink: S3AuditSink = {
 		name: 's3',
 		append(event) {
 			if (closed) throw Error('S3 sink is closed');
@@ -268,10 +311,10 @@ export const createS3AuditSink = (
 			const line = JSON.stringify(event) + '\n',
 				size = Buffer.byteLength(line);
 			if (size > maxBatchBytes)
-				throw Error('Audit event exceeds maxBatchBytes');
+				throw auditFailure('invalid', 'Audit event exceeds maxBatchBytes');
 			let earlier: Promise<void> | undefined;
 			if (lines.length >= maxBatchSize || bytes + size > maxBatchBytes) {
-				if (active) throw Error('Audit S3 buffer full');
+				if (active) throw auditFailure('full', 'Audit S3 buffer full');
 				earlier = submit();
 			}
 			if (!lines.length) first = event.at;
@@ -312,5 +355,6 @@ export const createS3AuditSink = (
 			}
 		}
 	};
+	return sink;
 };
 export { DEFAULTS as S3_AUDIT_SINK_DEFAULTS };

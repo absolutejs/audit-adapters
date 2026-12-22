@@ -2,6 +2,17 @@
 
 Archive Audit events as JSONL through an injected `put(key, body, contentType)` callback. Version 0.2 requires Audit 0.3.
 
+## Health and timeouts
+
+- A PUT that takes longer than `putTimeoutMs` (default 30 seconds) counts as
+  failed, and the sink waits for review, since the object may still land.
+- A failed PUT keeps the driver's error as the cause. `@absolutejs/audit/health`
+  can then tell refused credentials (`InvalidAccessKeyId`, 403) from a bucket
+  that can't be reached or a timeout.
+- While a sink waits for review, its writes fail as `paused`. A buffer that is
+  full while an upload is in flight fails as `full`.
+- Flushes run by the background timer are recorded in `audit_copies`.
+
 ## Durable delivery
 
 For critical evidence, use the [Audit transactional outbox](https://github.com/absolutejs/audit#durable-delivery-with-postgresql). Run a worker against one stable destination and bucket.

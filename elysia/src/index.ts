@@ -37,6 +37,10 @@
  * so the plugin doesn't take a hard dep).
  */
 import type { Audit } from '@absolutejs/audit';
+import {
+	recordAuditFailure,
+	recordAuditSuccess
+} from '@absolutejs/audit/health';
 import { readActiveTraceId } from '@absolutejs/telemetry';
 import { Elysia } from 'elysia';
 
@@ -247,7 +251,10 @@ export const auditElysia = (options: AuditElysiaOptions) => {
 				if (actor !== undefined) {
 					try {
 						resolvedActor = await actor(ctx as unknown as ElysiaRequestContext);
-					} catch {
+						recordAuditSuccess('intake', 'elysia.actor');
+					} catch (error) {
+						// The record is still written, without who made the request.
+						recordAuditFailure('intake', 'elysia.actor', error);
 						resolvedActor = undefined;
 					}
 				}
@@ -268,7 +275,10 @@ export const auditElysia = (options: AuditElysiaOptions) => {
 							status
 						});
 						metadata = result;
-					} catch {
+						recordAuditSuccess('intake', 'elysia.redact');
+					} catch (error) {
+						// Nothing unredacted may be written, so this record is lost.
+						recordAuditFailure('intake', 'elysia.redact', error);
 						failed('redact');
 						return;
 					}

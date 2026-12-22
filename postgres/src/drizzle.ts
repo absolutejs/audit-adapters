@@ -3,6 +3,7 @@ import type {
   AuditEventFilter,
   AuditSink,
 } from "@absolutejs/audit";
+import { recordAuditCall } from "@absolutejs/audit/health";
 import {
   and,
   desc,
@@ -112,34 +113,40 @@ export const createDrizzleAuditSink = <DB extends AnyPgDatabase>({
       target: event.target,
     });
   },
-  list: async (filter?: AuditEventFilter) => {
-    const conditions: SQL[] = [];
-    if (filter?.actor !== undefined)
-      conditions.push(eq(table.actor, filter.actor));
-    if (filter?.kind !== undefined)
-      conditions.push(sql`strpos(${table.kind}, ${filter.kind}) > 0`);
-    if (filter?.since !== undefined)
-      conditions.push(gte(table.at, filter.since));
-    if (filter?.until !== undefined)
-      conditions.push(lte(table.at, filter.until));
+  list: (filter?: AuditEventFilter) =>
+    recordAuditCall("reads", "drizzle-postgres.list", async () => {
+      const conditions: SQL[] = [];
+      if (filter?.actor !== undefined)
+        conditions.push(eq(table.actor, filter.actor));
+      if (filter?.kind !== undefined)
+        conditions.push(sql`strpos(${table.kind}, ${filter.kind}) > 0`);
+      if (filter?.since !== undefined)
+        conditions.push(gte(table.at, filter.since));
+      if (filter?.until !== undefined)
+        conditions.push(lte(table.at, filter.until));
 
-    const rows = await db
-      .select()
-      .from(table)
-      .where(conditions.length === 0 ? undefined : and(...conditions))
-      .orderBy(desc(table.at), desc(table.id))
-      .limit(boundedLimit(filter?.limit));
+      const rows = await db
+        .select()
+        .from(table)
+        .where(conditions.length === 0 ? undefined : and(...conditions))
+        .orderBy(desc(table.at), desc(table.id))
+        .limit(boundedLimit(filter?.limit));
 
-    return rows.reverse().map(eventFromRow);
-  },
+      return rows.reverse().map(eventFromRow);
+    }),
   name: "drizzle-postgres",
-  prune: async (before) =>
-    (
-      await db
-        .delete(table)
-        .where(lt(table.at, before))
-        .returning({ id: table.id })
-    ).length,
+  prune: (before) =>
+    recordAuditCall(
+      "reads",
+      "drizzle-postgres.prune",
+      async () =>
+        (
+          await db
+            .delete(table)
+            .where(lt(table.at, before))
+            .returning({ id: table.id })
+        ).length,
+    ),
 });
 
 export const createBunSqlDrizzleAuditSink = <DB extends AnyPgDatabase>({

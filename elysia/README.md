@@ -166,6 +166,16 @@ registered on the parent app, not just routes defined on the plugin.
 - **Sampling** — every request emits. Audit isn't a place to sample.
 
 
+## Health
+
+With `@absolutejs/audit/health`, the plugin records into `audit_intake`:
+- `elysia.redact`: when `redact` throws, the record is not written (nothing
+  unredacted may be), so it counts as a lost record.
+- `elysia.actor`: when `actor` throws, the record is written without an actor.
+
+Failures are classified by kind, never by their message. Writes to the sinks
+are recorded by `@absolutejs/audit` itself.
+
 ## Audit 0.3
 
 The after-response hook preserves the HTTP result. Set onAuditFailure to observe the phase (append or redact) without exposing the request or exception. A redaction error skips unsafe output. A failed append also surfaces when draining Audit. Never repeat a completed business operation on an audit error. For mandatory transactional records, stage an outbox intent inside the business transaction. An after-response hook cannot roll back an already committed operation.
