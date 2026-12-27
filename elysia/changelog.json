@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Accepts Telemetry 0.5 as well as 0.4, so an app that has moved to 0.5 installs one copy"
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.4.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "A redact that throws (the record is lost) and an actor resolver that throws (the record is written without an actor) are recorded in audit_intake as elysia.redact and elysia.actor, by kind. Requires @absolutejs/audit 0.4.1",
 					"symbols": [
