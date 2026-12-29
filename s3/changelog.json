@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Ship offline audit-s3 diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.3.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "A failed PUT dropped the driver's error, so refused credentials and an unreachable bucket looked the same; it is kept as the cause. Writes while waiting for review fail as paused, a full buffer as full, an oversized event as invalid",
 					"symbols": [

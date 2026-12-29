@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/audit-elysia",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Elysia plugin emitting one structured audit event per request into @absolutejs/audit. Wires into request + afterResponse so success AND error paths are captured. Orthogonal to @elysia/server-timing (perf headers) and @elysia/opentelemetry (sampled tracing); optionally correlates with the active OTel trace id.",
   "repository": {
     "type": "git",
@@ -18,7 +18,9 @@
   "license": "Apache-2.0",
   "author": "Alex Kahn",
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1,
+    "doctorHostChecks": true
   },
   "publishConfig": {
     "access": "public"
@@ -73,12 +75,14 @@
       "import": "./dist/manifest.js",
       "default": "./dist/manifest.js"
     },
-    "./manifest.json": "./dist/manifest.json"
+    "./manifest.json": "./dist/manifest.json",
+    "./diagnostics": "./diagnostics.mjs"
   },
   "files": [
     "CHANGELOG.md",
     "README.md",
     "changelog.json",
-    "dist"
+    "dist",
+    "diagnostics.mjs"
   ]
 }

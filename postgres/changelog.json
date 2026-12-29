@@ -6,6 +6,16 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Ship offline audit-postgres diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.5.1"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "list and prune are recorded in the audit_reads health check (missing tables fail it at once); stored metadata that isn't JSON fails as invalid. Requires @absolutejs/audit 0.4.1",
 					"symbols": [
 						"createPostgresAuditSink",
